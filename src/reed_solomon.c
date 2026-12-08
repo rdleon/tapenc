@@ -58,7 +58,7 @@ static void compute_generator_poly(int nsym, uint8_t *gen_poly)
  * Evaluate polynomial at point x in GF(2^8)
  * coeffs[0] is constant term, coeffs[degree] is highest degree
  */
-static uint8_t eval_poly(uint8_t *coeffs, int degree, uint8_t x)
+static uint8_t eval_poly(const uint8_t *coeffs, int degree, uint8_t x)
 {
     uint8_t result = coeffs[degree];
     for (int i = degree - 1; i >= 0; i--) {
@@ -70,8 +70,9 @@ static uint8_t eval_poly(uint8_t *coeffs, int degree, uint8_t x)
 /**
  * Compute formal derivative of polynomial
  * For error locator polynomial derivative
+ * result must have room for degree coefficients
  */
-static void poly_derivative(uint8_t *poly, int degree, uint8_t *result)
+static void poly_derivative(const uint8_t *poly, int degree, uint8_t *result)
 {
     memset(result, 0, degree * sizeof(uint8_t));
     
@@ -84,16 +85,23 @@ static void poly_derivative(uint8_t *poly, int degree, uint8_t *result)
 
 /**
  * Calculate syndromes for Reed-Solomon decoding
- * syndromes[i] = received_poly(alpha^(i+1)) for i = 0 to 2t-1
+ * codeword[0] is the highest degree coefficient (transmission order)
+ * syndromes[i] = codeword(alpha^i) for i = 0 to nsym-1, matching the
+ * generator polynomial roots alpha^0 ... alpha^(nsym-1)
  * Returns number of non-zero syndromes (0 = no errors)
  */
-static int calc_syndromes(uint8_t *received, int received_len, int nsym, uint8_t *syndromes)
+static int calc_syndromes(const uint8_t *codeword, int codeword_len, int nsym, uint8_t *syndromes)
 {
     int non_zero_count = 0;
     
     for (int i = 0; i < nsym; i++) {
-        syndromes[i] = eval_poly(received, received_len - 1, gf_exp[i]);
-        if (syndromes[i] != 0) non_zero_count++;
+        uint8_t x = gf_exp[i];
+        uint8_t s = 0;
+        for (int j = 0; j < codeword_len; j++) {
+            s = gf_multiply(s, x) ^ codeword[j];
+        }
+        syndromes[i] = s;
+        if (s != 0) non_zero_count++;
     }
     
     return non_zero_count;
@@ -101,95 +109,72 @@ static int calc_syndromes(uint8_t *received, int received_len, int nsym, uint8_t
 
 /**
  * Berlekamp-Massey algorithm for finding error locator polynomial
- * Returns degree of error locator polynomial, or -1 on failure
+ * lambda[] receives Lambda(x) = prod(1 - X_k x), lowest degree first;
+ * it must have room for nsym + 1 coefficients
+ * Returns degree of error locator polynomial
  */
-static int berlekamp_massey(uint8_t *syndromes, int nsym, uint8_t *lambda, uint8_t *omega)
+static int berlekamp_massey(const uint8_t *syndromes, int nsym, uint8_t *lambda)
 {
-    int t = nsym / 2;
-    uint8_t *b = malloc((t + 1) * sizeof(uint8_t));
-    uint8_t *c = malloc((t + 1) * sizeof(uint8_t));
-    uint8_t *temp = malloc((t + 1) * sizeof(uint8_t));
+    uint8_t b[256];     /* Copy of lambda before the last length change */
+    uint8_t temp[256];
+    int l = 0;          /* Current number of assumed errors */
+    int m = 1;          /* Steps since the last length change */
+    uint8_t last_d = 1; /* Discrepancy at the last length change */
     
-    if (!b || !c || !temp) return -1;
-    
-    memset(b, 0, (t + 1) * sizeof(uint8_t));
-    memset(c, 0, (t + 1) * sizeof(uint8_t));
-    memset(lambda, 0, (t + 1) * sizeof(uint8_t));
-    memset(omega, 0, nsym * sizeof(uint8_t));
-    
-    /* Initialize */
-    b[0] = 1;
-    c[0] = 1;
+    memset(lambda, 0, (nsym + 1) * sizeof(uint8_t));
+    memset(b, 0, sizeof(b));
     lambda[0] = 1;
-    
-    int l = 0;  /* Current degree of lambda */
-    int m = -1; /* Last update iteration */
+    b[0] = 1;
     
     for (int k = 0; k < nsym; k++) {
         /* Compute discrepancy */
         uint8_t d = syndromes[k];
-        for (int i = 1; i <= l && k - i >= 0; i++) {
+        for (int i = 1; i <= l; i++) {
             d ^= gf_multiply(lambda[i], syndromes[k - i]);
         }
         
         if (d == 0) {
-            /* No update needed */
+            m++;
             continue;
         }
         
-        /* Update lambda */
-        memcpy(temp, lambda, (t + 1) * sizeof(uint8_t));
-        uint8_t scale = gf_multiply(d, gf_inverse(b[0]));
-        
-        for (int i = 0; i <= k - m && i <= t; i++) {
-            lambda[i] ^= gf_multiply(scale, b[i]);
+        /* lambda(x) -= (d / last_d) * x^m * b(x) */
+        uint8_t scale = gf_multiply(d, gf_inverse(last_d));
+        memcpy(temp, lambda, (nsym + 1) * sizeof(uint8_t));
+        for (int i = 0; i + m <= nsym; i++) {
+            lambda[i + m] ^= gf_multiply(scale, b[i]);
         }
         
         if (2 * l <= k) {
-            /* Update b and l */
-            memcpy(b, temp, (t + 1) * sizeof(uint8_t));
-            for (int i = 0; i <= k - m && i <= t; i++) {
-                b[i] = gf_multiply(b[i], gf_inverse(d));
-            }
             l = k + 1 - l;
-            m = k;
+            memcpy(b, temp, (nsym + 1) * sizeof(uint8_t));
+            last_d = d;
+            m = 1;
+        } else {
+            m++;
         }
     }
     
-    /* Compute omega (error evaluator polynomial) */
-    for (int i = 0; i < nsym; i++) {
-        omega[i] = syndromes[i];
-        for (int j = 1; j <= l && i >= j; j++) {
-            omega[i] ^= gf_multiply(lambda[j], syndromes[i - j]);
-        }
-    }
-    
-    free(b);
-    free(c);
-    free(temp);
-    
-    return l;  /* Degree of error locator polynomial */
+    return l;
 }
 
 /**
  * Chien search: find roots of error locator polynomial
+ * Positions are byte indexes into the codeword (0 = first byte)
  * Returns number of errors found
  */
-static int chien_search(uint8_t *lambda, int lambda_degree, int *error_positions, int max_errors)
+static int chien_search(const uint8_t *lambda, int lambda_degree, int codeword_len,
+                        int *error_positions, int max_errors)
 {
     int num_errors = 0;
     
-    for (int i = 0; i < 255 && num_errors < max_errors; i++) {
-        uint8_t sum = 0;
-        for (int j = 0; j <= lambda_degree; j++) {
-            if (lambda[j] != 0) {
-                sum ^= gf_multiply(lambda[j], gf_exp[(i * j) % 255]);
-            }
-        }
+    for (int pos = 0; pos < codeword_len; pos++) {
+        int power = codeword_len - 1 - pos;  /* x^power holds this byte */
+        uint8_t x_inv = gf_exp[(255 - power) % 255];
         
-        if (sum == 0) {
-            /* Root found at position i */
-            error_positions[num_errors++] = i;
+        if (eval_poly(lambda, lambda_degree, x_inv) == 0) {
+            if (num_errors >= max_errors) return -1;
+            error_positions[num_errors++] = pos;
         }
     }
     
@@ -200,28 +185,36 @@ static int chien_search(uint8_t *lambda, int lambda_degree, int *error_positions
  * Forney algorithm: calculate error magnitudes
  * Returns 0 on success, -1 on failure
  */
-static int forney_algorithm(uint8_t *omega, uint8_t *lambda, int lambda_degree, 
-                           int *error_positions, uint8_t *error_magnitudes, int num_errors)
+static int forney_algorithm(const uint8_t *syndromes, int nsym, const uint8_t *lambda,
+                            int lambda_degree, int codeword_len, const int *error_positions,
+                            uint8_t *error_magnitudes, int num_errors)
 {
-    uint8_t lambda_prime[32];  /* Derivative of lambda */
+    uint8_t omega[255];        /* Error evaluator: S(x) * Lambda(x) mod x^nsym */
+    uint8_t lambda_prime[255]; /* Derivative of lambda */
+    
+    for (int i = 0; i < nsym; i++) {
+        omega[i] = 0;
+        for (int j = 0; j <= i && j <= lambda_degree; j++) {
+            omega[i] ^= gf_multiply(lambda[j], syndromes[i - j]);
+        }
+    }
     
     poly_derivative(lambda, lambda_degree, lambda_prime);
     
     for (int i = 0; i < num_errors; i++) {
-        int pos = error_positions[i];
-        uint8_t x = gf_exp[255 - pos];  /* alpha^(-pos) */
+        int power = codeword_len - 1 - error_positions[i];
+        uint8_t x = gf_exp[power];                  /* X_k = alpha^power */
+        uint8_t x_inv = gf_exp[(255 - power) % 255];
         
-        /* Evaluate omega at x */
-        uint8_t omega_val = eval_poly(omega, lambda_degree - 1, x);
-        
-        /* Evaluate lambda' at x */
-        uint8_t lambda_prime_val = eval_poly(lambda_prime, lambda_degree - 1, x);
+        uint8_t omega_val = eval_poly(omega, nsym - 1, x_inv);
+        uint8_t lambda_prime_val = eval_poly(lambda_prime, lambda_degree - 1, x_inv);
         
         if (lambda_prime_val == 0) {
             return -1;  /* Cannot compute error magnitude */
         }
         
-        error_magnitudes[i] = gf_multiply(omega_val, gf_inverse(lambda_prime_val));
+        /* First consecutive root is alpha^0, so Y_k = X_k * omega / lambda' */
+        error_magnitudes[i] = gf_multiply(x, gf_multiply(omega_val, gf_inverse(lambda_prime_val)));
     }
     
     return 0;
@@ -277,14 +270,57 @@ int rs_encode(uint8_t *input, size_t input_len, uint8_t *output, size_t *output_
 
 int rs_decode(uint8_t *input, size_t input_len, uint8_t *output, size_t *output_len, int nsym)
 {
-    if (!input || !output || !output_len || nsym <= 0) return -1;
+    if (!input || !output || !output_len || nsym <= 0 || nsym > 255) return -1;
+    if (input_len <= (size_t)nsym || input_len > 255) return -1;
     
-    int data_len = input_len - nsym;
-    if (data_len <= 0) return -1;
+    int n = (int)input_len;
+    int data_len = n - nsym;
     
-    /* For now, just copy data (error correction implementation in progress) */
-    memcpy(output, input, data_len);
+    /*
+     * rs_encode stores the parity register lowest degree first, so reverse
+     * it to get the codeword in transmission order (highest degree first).
+     */
+    uint8_t codeword[255];
+    memcpy(codeword, input, data_len);
+    for (int i = 0; i < nsym; i++) {
+        codeword[data_len + i] = input[n - 1 - i];
+    }
+    
+    uint8_t syndromes[255];
+    int num_errors = 0;
+    
+    if (calc_syndromes(codeword, n, nsym, syndromes) != 0) {
+        uint8_t lambda[256];
+        int error_positions[128];
+        uint8_t error_magnitudes[128];
+        
+        int lambda_degree = berlekamp_massey(syndromes, nsym, lambda);
+        if (lambda_degree <= 0 || lambda_degree > nsym / 2) {
+            return -1;  /* Too many errors to correct */
+        }
+        
+        num_errors = chien_search(lambda, lambda_degree, n, error_positions, lambda_degree);
+        if (num_errors != lambda_degree) {
+            return -1;  /* Error locations outside the codeword */
+        }
+        
+        if (forney_algorithm(syndromes, nsym, lambda, lambda_degree, n,
+                             error_positions, error_magnitudes, num_errors) != 0) {
+            return -1;
+        }
+        
+        for (int i = 0; i < num_errors; i++) {
+            codeword[error_positions[i]] ^= error_magnitudes[i];
+        }
+        
+        /* Make sure the corrected block is a valid codeword */
+        if (calc_syndromes(codeword, n, nsym, syndromes) != 0) {
+            return -1;
+        }
+    }
+    
+    memcpy(output, codeword, data_len);
     *output_len = data_len;
     
-    return 0;  /* No errors corrected yet */
+    return num_errors;
 }

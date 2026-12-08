@@ -295,6 +295,7 @@ int main(int argc, char *argv[])
         
         size_t data_offset = header_size;
         size_t output_offset = 0;
+        int total_corrected = 0;
         for (size_t i = 0; i < num_chunks; i++) {
             uint32_t chunk_data_len;
             memcpy(&chunk_data_len, encoded_data + 8 + i * 4, 4);
@@ -312,7 +313,8 @@ int main(int argc, char *argv[])
             uint8_t chunk_decoded[255];  /* Max data + parity */
             size_t decoded_len = 0;
             
-            if (rs_decode(chunk_encoded, chunk_encoded_len, chunk_decoded, &decoded_len, ecc_bytes) < 0) {
+            int corrected = rs_decode(chunk_encoded, chunk_encoded_len, chunk_decoded, &decoded_len, ecc_bytes);
+            if (corrected < 0) {
                 fprintf(stderr, "Error: Reed-Solomon decoding failed for chunk %zu\n", i);
                 wav_free(audio_samples);
                 free(encoded_data);
@@ -330,6 +332,7 @@ int main(int argc, char *argv[])
             
             memcpy(&output_data[output_offset], chunk_decoded, chunk_data_len);
             output_offset += chunk_data_len;
+            total_corrected += corrected;
             data_offset += chunk_encoded_len;
         }
         
@@ -358,6 +361,7 @@ int main(int argc, char *argv[])
         printf("Decode successful:\n");
         printf("  Encoded size (with header and chunking): %zu bytes\n", encoded_len);
         printf("  Output size: %zu bytes\n", output_len);
+        printf("  Corrected bytes: %d\n", total_corrected);
         
         wav_free(audio_samples);
         free(encoded_data);

@@ -201,11 +201,17 @@ void test_rs_error_injection(void)
     size_t decoded_len = 0;
     
     int decode_result = rs_decode(corrupted_data, actual_encoded, decoded_data, &decoded_len, 32);
-    TEST_ASSERT(decode_result >= 0, "RS decoder attempts recovery from errors");
+    TEST_ASSERT(decode_result == 3, "RS decoder corrects 3 byte errors");
     TEST_ASSERT(decoded_len == input_len, "Decoded length maintained despite errors");
+    TEST_ASSERT(memcmp(input_data, decoded_data, input_len) == 0, "Corrupted data is restored");
     
-    printf("  ℹ Note: Full Berlekamp-Massey decoder not yet implemented\n");
-    printf("  ℹ Parity bytes are generated but error correction is basic\n");
+    /* Errors in the parity bytes are corrected as well */
+    memcpy(corrupted_data, encoded_data, actual_encoded);
+    corrupted_data[input_len] ^= 0x01;
+    corrupted_data[actual_encoded - 1] ^= 0x80;
+    decode_result = rs_decode(corrupted_data, actual_encoded, decoded_data, &decoded_len, 32);
+    TEST_ASSERT(decode_result == 2, "RS decoder corrects errors in parity bytes");
+    TEST_ASSERT(memcmp(input_data, decoded_data, input_len) == 0, "Data intact with damaged parity");
     
     free(encoded_data);
     free(corrupted_data);
@@ -233,19 +239,23 @@ void test_rs_max_errors(void)
     uint8_t *corrupted_data = malloc(actual_encoded);
     memcpy(corrupted_data, encoded_data, actual_encoded);
     
-    /* Inject 10 byte errors (within correction capacity of 16) */
-    for (int i = 0; i < 10; i++) {
-        corrupted_data[i] ^= 0xFF;
+    /* Inject 16 byte errors (the correction capacity with 32 parity bytes) */
+    for (int i = 0; i < 16; i++) {
+        corrupted_data[i * 5] ^= (uint8_t)(0xFF - i);
     }
     
     /* Decode */
     uint8_t *decoded_data = malloc(input_len);
     size_t decoded_len = 0;
     
-    rs_decode(corrupted_data, actual_encoded, decoded_data, &decoded_len, 32);
+    int decode_result = rs_decode(corrupted_data, actual_encoded, decoded_data, &decoded_len, 32);
+    TEST_ASSERT(decode_result == 16, "RS decoder corrects 16 byte errors");
+    TEST_ASSERT(memcmp(input_data, decoded_data, input_len) == 0, "Data restored at full capacity");
     
-    printf("  ℹ Correctable error capacity: 16 bytes with 32 parity bytes\n");
-    printf("  ℹ Berlekamp-Massey decoder needed for actual error correction\n");
+    /* One more error is beyond the capacity and must be reported */
+    corrupted_data[actual_encoded - 1] ^= 0x42;
+    decode_result = rs_decode(corrupted_data, actual_encoded, decoded_data, &decoded_len, 32);
+    TEST_ASSERT(decode_result == -1, "RS decoder reports failure with 17 byte errors");
     
     free(encoded_data);
     free(corrupted_data);
